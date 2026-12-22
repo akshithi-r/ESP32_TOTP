@@ -1,9 +1,9 @@
-// Door TOTP project, step 1: confirm the ESP32 drives the ILI9341 panel and the
-// XPT2046 touch controller answers. The pins and panel options come from the
-// build_flags in platformio.ini, TFT_eSPI reads them at compile time.
+// Door TOTP project, step 1: confirm the board drives the ILI9341 panel and the
+// XPT2046 touch controller answers. The board, pins and panel options come from
+// platformio.ini, TFT_eSPI reads the build_flags at compile time.
 //
 // Serial monitor (115200), one word per line:
-//   test   draw the test card (the BOOT button does the same)
+//   test   draw the test card
 //   paint  blank screen, draw with a fingertip
 //   raw    print raw touch readings while the screen is pressed
 //   cal    calibrate touch, tap the tip of the four corner arrows
@@ -12,13 +12,30 @@
 //   id     read the controller ID again
 //   help   list the above
 
-#include <Preferences.h>
+#include <EEPROM.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
+#ifdef ESP8266
+#include <ESP8266WiFi.h>
+#endif
 
 static TFT_eSPI tft;
 
-static const uint8_t PIN_BOOT = 0;
+#ifdef ESP8266
+static const char CHIP_NAME[] = "ESP8266";
+#else
+static const char CHIP_NAME[] = "ESP32";
+#endif
+
+// Settings that survive a power cycle, kept as one EEPROM record.
+struct Settings {
+  uint8_t magic;
+  uint8_t rotation;
+  uint8_t inverted;
+  uint8_t calRotation;
+  uint16_t cal[5];
+};
+static const uint8_t SETTINGS_MAGIC = 0xA5;
 
 // Rough mapping used until a calibration has been made for the current rotation.
 static uint16_t fallbackCal[5] = {300, 3900, 300, 3900, 3};
@@ -29,13 +46,35 @@ static uint8_t rotation = 0;
 static bool inverted = false;
 static uint16_t calData[5];
 static uint8_t calRotation = 255;
-static Preferences prefs;
 
 static const uint16_t PENS[6] = {TFT_WHITE, TFT_RED, TFT_YELLOW, TFT_GREEN, TFT_CYAN, TFT_MAGENTA};
 static uint8_t pen = 0;
 static bool wasTouched = false;
 static uint32_t lastTouchPrint = 0;
-static bool buttonArmed = true;
+
+static void loadSettings() {
+  Settings saved;
+  EEPROM.begin(sizeof(Settings));
+  EEPROM.get(0, saved);
+  if (saved.magic != SETTINGS_MAGIC) {
+    return;
+  }
+  rotation = saved.rotation < 4 ? saved.rotation : 0;
+  inverted = saved.inverted != 0;
+  memcpy(calData, saved.cal, sizeof(calData));
+  calRotation = saved.calRotation;
+}
+
+static void saveSettings() {
+  Settings saved;
+  saved.magic = SETTINGS_MAGIC;
+  saved.rotation = rotation;
+  saved.inverted = inverted ? 1 : 0;
+  saved.calRotation = calRotation;
+  memcpy(saved.cal, calData, sizeof(saved.cal));
+  EEPROM.put(0, saved);
+  EEPROM.commit();
+}
 
 // Centred text. font 2 and 4 are the built-in bitmaps, font 1 is whichever free
 // font was last selected with setFreeFont().
@@ -47,14 +86,14 @@ static void centreText(const char *text, int32_t y, uint8_t font, uint16_t color
 
 static void printId() {
   // 0x04 is RDDID. An ILI9341 answers 93 41; all 00 or all FF usually means
-  // the MISO wire (GPIO19) is missing, so touch will not work either.
+  // the MISO wire is missing, so touch will not work either.
   uint8_t id[4];
   for (uint8_t i = 0; i < 4; ++i) {
     id[i] = tft.readcommand8(0x04, i);
   }
   Serial.printf("Controller ID %02X %02X %02X %02X (ILI9341 reads 93 41 xx xx)\n", id[0], id[1], id[2], id[3]);
   if (id[0] != 0x93) {
-    Serial.println("Unexpected ID, check GPIO19 to SDO and T_DO");
+    Serial.println("Unexpected ID, check the SDO (MISO) wire");
   }
 }
 
@@ -65,8 +104,9 @@ static void drawTestCard() {
 
   const int32_t title = h / 14;
   tft.setFreeFont(&FreeSansBold12pt7b);
-  centreText("ESP32 + ILI9341", title, 1, TFT_WHITE);
   char line[40];
+  snprintf(line, sizeof(line), "%s + ILI9341", CHIP_NAME);
+  centreText(line, title, 1, TFT_WHITE);
   snprintf(line, sizeof(line), "TFT_eSPI %s", TFT_ESPI_VERSION);
   centreText(line, title + 22, 2, TFT_LIGHTGREY);
   snprintf(line, sizeof(line), "%ldx%ld rot %u %s", (long)w, (long)h, rotation, inverted ? "inv" : "");
@@ -88,6 +128,9 @@ static void drawTestCard() {
     tft.drawFastVLine(x, barTop + 24, 8, tft.color565(v, 0, 0));
     tft.drawFastVLine(x, barTop + 34, 8, tft.color565(0, v, 0));
     tft.drawFastVLine(x, barTop + 44, 8, tft.color565(0, 0, v));
+    if ((x & 15) == 0) {
+      yield();
+    }
   }
 
   // Shapes, one per quarter of the width.
@@ -136,12 +179,11 @@ static void applyRotation() {
 }
 
 static void runCal() {
-  Serial.println("Tap the tip of each arrow as it appears, press EN to abort");
+  Serial.println("Tap the tip of each arrow as it appears, press RST to abort");
   tft.fillScreen(TFT_BLACK);
   tft.calibrateTouch(calData, TFT_WHITE, TFT_BLACK, 15);
   calRotation = rotation;
-  prefs.putBytes("cal", calData, sizeof(calData));
-  prefs.putUChar("calRotation", calRotation);
+  saveSettings();
   tft.setTouch(calData);
   Serial.printf("Calibration %u %u %u %u %u saved for rotation %u\n", calData[0], calData[1], calData[2], calData[3],
                 calData[4], calRotation);
@@ -186,22 +228,6 @@ static void serviceRaw() {
   delay(50);
 }
 
-static void serviceButton() {
-  if (digitalRead(PIN_BOOT) == HIGH) {
-    buttonArmed = true;
-    return;
-  }
-  if (!buttonArmed) {
-    return;
-  }
-  buttonArmed = false;
-  delay(30);
-  if (digitalRead(PIN_BOOT) == LOW) {
-    screen = Screen::Test;
-    drawTestCard();
-  }
-}
-
 static void handleLine(char *line) {
   while (*line == ' ') {
     ++line;
@@ -222,12 +248,12 @@ static void handleLine(char *line) {
     return;
   } else if (strcmp(line, "INV") == 0) {
     inverted = !inverted;
-    prefs.putBool("inverted", inverted);
+    saveSettings();
     tft.invertDisplay(inverted);
     Serial.printf("Inversion %s\n", inverted ? "on" : "off");
   } else if (strcmp(line, "ROT") == 0) {
     rotation = (rotation + 1) % 4;
-    prefs.putUChar("rotation", rotation);
+    saveSettings();
     applyRotation();
     if (calRotation != rotation) {
       Serial.println("Touch is not calibrated for this rotation, type cal");
@@ -267,20 +293,18 @@ static void serviceSerial() {
 }
 
 void setup() {
-  pinMode(PIN_BOOT, INPUT_PULLUP);
-
   Serial.begin(115200);
   delay(200);
   Serial.println("\nILI9341 bring-up test");
+#ifdef ESP8266
+  // Offline unit, keep the radio off.
+  WiFi.mode(WIFI_OFF);
+  WiFi.forceSleepBegin();
+#endif
   Serial.printf("Pins CS %d DC %d RST %d, touch CS %d, SPI %d/%d/%d\n", TFT_CS, TFT_DC, TFT_RST, TOUCH_CS, TFT_SCLK,
                 TFT_MOSI, TFT_MISO);
 
-  prefs.begin("tft", false);
-  rotation = prefs.getUChar("rotation", 0);
-  inverted = prefs.getBool("inverted", false);
-  if (prefs.getBytes("cal", calData, sizeof(calData)) == sizeof(calData)) {
-    calRotation = prefs.getUChar("calRotation", 255);
-  }
+  loadSettings();
 
   tft.init();
   applyRotation();
@@ -295,7 +319,6 @@ void setup() {
 
 void loop() {
   serviceSerial();
-  serviceButton();
   if (screen == Screen::Raw) {
     serviceRaw();
     return;
